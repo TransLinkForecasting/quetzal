@@ -1,5 +1,6 @@
 import numpy as np
 import pandas as pd
+import geopandas as gpd
 from quetzal.engine import connectivity, engine, gps_tracks
 from quetzal.engine.add_network import NetworkCaster
 from quetzal.engine.add_network_mapmatching import (
@@ -8,6 +9,13 @@ from quetzal.engine.add_network_mapmatching import (
     Parallel_Mapmatching,
     duplicate_nodes,
     flatten_road_link_list,
+    remove_duplicated_links,
+)
+from quetzal.engine.road_nodes_mapmatching import (
+    get_nodes_list,
+    viterbi_mapmatching,
+    RoadNetwork,
+    route_between_points,
 )
 from quetzal.engine.add_network_common_links import (
     find_common_sets,
@@ -42,6 +50,8 @@ log = model.log
 
 
 class PreparationModel(model.Model, cubemodel.cubeModel):
+    links: gpd.GeoDataFrame
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
 
@@ -559,6 +569,8 @@ class PreparationModel(model.Model, cubemodel.cubeModel):
         overwrite_nodes: bool = False,
         remove_duplicated_links_per_trips: bool = True,
         simplify=100,
+        precompute_routing=True,
+        allow_u_turns=False,
         num_cores=1,
         **kwargs,
     ):
@@ -623,7 +635,8 @@ class PreparationModel(model.Model, cubemodel.cubeModel):
             n_neighbors_centroid=n_neighbors_centroid,
             radius_search=radius_search,
             on_centroid=on_centroid,
-            precompute_routing=True,
+            precompute_routing=precompute_routing,
+            allow_u_turns=allow_u_turns,
         )
         gps_tracks = get_gps_tracks(self.links, by=by, sequence=sequence, simplify=simplify)
         matched_links, links_mat, _ = Parallel_Mapmatching(
@@ -642,7 +655,7 @@ class PreparationModel(model.Model, cubemodel.cubeModel):
 
         index_dict = gps_tracks['link_index'].to_dict()
         matched_links.index = matched_links.index.map(index_dict.get)
-
+        self.matched_links = matched_links.copy()
         # keep first points (a for each link, and the next is the b)
         firsts = (
             matched_links.reset_index().drop_duplicates(subset=['trip_id', 'index'], keep='first').set_index('index')
@@ -664,6 +677,7 @@ class PreparationModel(model.Model, cubemodel.cubeModel):
         self.links['offset_b'] = self.links.index.map(offset_b_dict.get)
 
         # drop last routing per trip as its nothing (its like last trip point to next trip first point)
+        self.links_mat = links_mat.copy()
         links_mat = links_mat.drop(links_mat.groupby(by).tail(1).index)  # todo before reindexing
         links_mat.index = links_mat.index.map(index_dict.get)
 
@@ -761,26 +775,140 @@ class PreparationModel(model.Model, cubemodel.cubeModel):
 
             self.links['geometry'] = crops(self.links, self.nodes)
 
-        def remove_dup_in_road_link_list(links):
-            """
-            ex: links 1 et 2 are [rlink_1, rlink_2] and [rlink_2, rlink_3] => [rlink_1, rlink_2] and [rlink_3]
-            this make sure that we dont count a road link multiple time qhen asigning load!
-            """
-            res = {}
-            for t in links['trip_id'].unique():
-                trip = links[links['trip_id'] == t]
-                visited_links = set()
-                for i, ls in trip['road_link_list'].items():
-                    if type(ls) is not list:
-                        ls = []
-                    new_ls = [el for el in ls if el not in visited_links]
-                    visited_links.update(new_ls)
-                    res[i] = new_ls
-            links['road_link_list'] = links.index.map(res)
-            return links
+        if remove_duplicated_links_per_trips:
+            self.links['road_link_list'] = remove_duplicated_links(self.links, by)
+
+    def preparation_pt_nodes_on_road_nodes(
+        self,
+        by='trip_id',
+        sequence='link_sequence',
+        n_neighbors=4,
+        linestring_length=True,
+        min_nodes=True,
+        remove_duplicated_links_per_trips=False,
+        overwrite_geom=False,
+        num_workers=1,
+        **kwargs,
+    ):
+
+        nodes_list = get_nodes_list(self.links, by=by, sequence=sequence)
+        road_network = RoadNetwork(
+            self.road_links, self.road_nodes, n_neighbors=n_neighbors, linestring_length=linestring_length
+        )
+        matched_nodes = viterbi_mapmatching(nodes_list, road_network, num_workers=num_workers, **kwargs)
+        matched_nodes = route_between_points(matched_nodes, road_network, by=by, min_nodes=min_nodes)
+        road_node_dict = matched_nodes.set_index('link_index')['road_node_list']
+        road_link_dict = matched_nodes.set_index('link_index')['road_link_list']
+
+        self.links['road_node_list'] = self.links.index.map(road_node_dict.get)
+
+        self.links['road_link_list'] = self.links['road_link_list'].apply(lambda x: x if isinstance(x, list) else [])
+        self.links['road_node_list'] = self.links['road_node_list'].apply(lambda x: x if isinstance(x, list) else [])
+        length_dict = road_network.road_links['length'].to_dict()
+        # we exclude last link in road_link_list and add offset_b
+        self.links['length'] = self.links['road_link_list'].apply(lambda ls: sum([*map(length_dict.get, ls)]))
+
+        if overwrite_geom:
+            # def overwrite_nodes(self):
+            nodes_a = self.links[['a', 'road_node_list']].rename(columns={'a': 'node'})
+            nodes_a['rnode'] = nodes_a['road_node_list'].apply(lambda ls: ls[0])
+            nodes_b = self.links[['b', 'road_node_list']].rename(columns={'b': 'node'})
+            nodes_b['rnode'] = nodes_b['road_node_list'].apply(lambda ls: ls[-1])
+            nodes = pd.concat([nodes_a.drop(columns=['road_node_list']), nodes_b.drop(columns=['road_node_list'])])
+
+            # get duplicates nodes (same node, different road_node mapmatched)
+            nodes['rank'] = nodes.groupby(['node'])['rnode'].rank(method='dense').astype(int) - 1
+            nodes['new_name'] = nodes['node'] + '-' + nodes['rank'].astype(str)
+            nodes['new_name'] = np.where(nodes['rank'] > 0, nodes['new_name'], nodes['node'])
+
+            new_nodes = nodes[nodes['rank'] > 0]
+            print(len(new_nodes), 'new_nodes')
+
+            new_index_dict = new_nodes.reset_index().set_index(['index', 'node'])['new_name'].to_dict()
+            # add new node in links
+            self.links['new_b'] = self.links.reset_index().set_index(['index', 'b']).index.map(new_index_dict.get)
+            self.links['new_a'] = self.links.reset_index().set_index(['index', 'a']).index.map(new_index_dict.get)
+            self.links['a'] = self.links['new_a'].combine_first(self.links['a'])
+            self.links['b'] = self.links['new_b'].combine_first(self.links['b'])
+            self.links = self.links.drop(columns=['new_a', 'new_b'])
+
+            # add new nodes to self.nodes
+            new_nodes = new_nodes.drop_duplicates('new_name').set_index('node')[['new_name']]
+            new_nodes = new_nodes.merge(self.nodes, left_index=True, right_index=True)
+            new_nodes = new_nodes.set_index('new_name')
+            self.nodes = pd.concat([self.nodes, new_nodes])
+            # cahnge geom for road geom
+            nodes = nodes.drop_duplicates('new_name')
+            geom_dict = self.road_nodes['geometry']
+            nodes['geometry'] = nodes['rnode'].map(geom_dict)
+            geom_dict = nodes.drop_duplicates('new_name').set_index('new_name')['geometry'].to_dict()
+            self.nodes['new_geometry'] = self.nodes.index.map(geom_dict)
+            self.nodes['geometry'] = self.nodes['new_geometry'].combine_first(self.nodes['geometry'])
+            self.nodes = self.nodes.drop(columns=['new_geometry'])
+
+            # rewirte links geometry
+            links_geom_dict = self.road_links['geometry'].to_dict()
+            nodes_geom_dict = self.road_nodes['geometry'].to_dict()
+
+            def get_geom_from_roads(ls: list[str], geom_dict: dict[str, LineString]):
+                if len(ls) == 0:
+                    return None
+                geoms = [*map(geom_dict.get, ls)]
+                if len(geoms) == 1:
+                    return geoms[0]
+                points = [c for c in geoms[0].coords]
+                for line in geoms[1:]:
+                    points.extend(line.coords[1:])
+                return LineString(points)
+
+            self.links['new_geometry'] = self.links['road_link_list'].apply(
+                lambda x: get_geom_from_roads(x, links_geom_dict)
+            )
+            # when there is no road_links. return the rnode-rnode geometry. we want to overwrite those geometry too.
+            mask = self.links['road_link_list'].apply(len) == 0
+            self.links.loc[mask, 'new_geometry'] = self.links.loc[mask, 'road_node_list'].apply(
+                lambda ls: LineString([nodes_geom_dict[ls[0]], nodes_geom_dict[ls[-1]]])
+            )
+            self.links['geometry'] = self.links['new_geometry'].combine_first(self.links['geometry'])
+            self.links.drop(columns=['new_geometry'], inplace=True)
 
         if remove_duplicated_links_per_trips:
-            self.links = remove_dup_in_road_link_list(self.links)
+            self.links['road_link_list'] = remove_duplicated_links(self.links, by)
+
+    def preparation_analysis_pt_vertices(self, walk_on_road=False):
+        """build a unique int index for every vertices for the pt_pathfinder and pt_los analysis.
+
+        Parameters
+        ----------
+        walk_on_road : bool, optional, default False
+                        if walk on road: add road_node to the vertices
+
+        Builds
+        ----------
+        self.pt_vertices : pd.Dataframe qith columns
+                        'index': unique int index
+                        'vertex': model dataframe index
+                        'source': model dataframe (zones | nodes | links | road_nodes)
+                        'type': vertex type for analysis_pt_los (centroid | node | link)
+        self.index_vertex: dict[int, str]
+                        dict from new int indexes to original frame indexes
+        self.vertex_index: dict[str, int]
+                        reversed of index_vertex
+        """
+
+        zones = pd.DataFrame({'vertex': self.zones.index, 'source': 'zones', 'type': 'centroid'})
+        nodes = pd.DataFrame({'vertex': self.nodes.index, 'source': 'nodes', 'type': 'node'})
+        links = pd.DataFrame({'vertex': self.links.index, 'source': 'links', 'type': 'link'})
+        rnodes = pd.DataFrame()
+        if walk_on_road:
+            rnodes = pd.DataFrame({'vertex': self.road_nodes.index, 'source': 'road_nodes', 'type': 'node'})
+        vertices_df = pd.concat([zones, nodes, rnodes, links], ignore_index=True)
+        vertices_df = vertices_df.drop_duplicates(subset=['vertex']).reset_index(drop=True)
+        vertices_df.index.name = 'index'
+
+        self.pt_vertices = vertices_df
+        self.index_vertex: dict[int, str] = vertices_df['vertex'].to_dict()  # type: ignore
+        self.vertex_index: dict[str, int] = {v: k for k, v in self.index_vertex.items()}
 
     @track_args
     def preparation_logit(

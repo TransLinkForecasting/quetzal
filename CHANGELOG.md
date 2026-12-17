@@ -1,3 +1,70 @@
+## [3.13.2] (2026-12-15)
+## Optimization
+ * Faster pt pathfinder  (3x faster): 
+    * Added argument fast=True to use the vertex index (int) like in analysis_pt_los.
+    * this also improve analysis_pt_los performance as there is no tuple of string to arr of int conversion
+
+## Changes 
+  * preparation_analysis_pt_vertices() must be run before pathfinder or analysis_pt_los now. this ensure consistency of vertex between TransportModel and AnalysisModel
+  * preparation_analysis_pt_vertices() return a new df self.pt_vertices that gives the model vertices index
+
+## bug fixes
+  * step_pt_pathfinder: add back path_analysis=True arg
+  * analysis_pt_time: boarding_time was not working as a float (was using the self.links.columns)
+  * AON_road_pathfinder: allow more problem in the network. let rlinks have duplicates.reindex zone_to_road when index are duplicated.
+## [3.13.1] (2026-12-10)
+## Changes 
+ * fast pt paths analysis methods
+    * rename node_index to vertex_index and index_node to index_vertex 
+    * rename to_skip to omitted in analysis_pt_los()
+
+## [3.13.0] (2026-12-10)
+## Optimization
+  * Faster pt paths analysis methods.
+    * create _paths, _boardings etc (starting with _) as list of int. sm.index_node can be use to decode back to str.
+      this new method uses less memory and is approx 5x faster. usefull when evaluating stuff on dense los.
+      NOTE: not all function will support this at the moment. you can also recreate the normal paths (path of str) with self.analysis_reindex_pt_los_path(new_cols=[]). You can also provide them directly in analysis_pt_los(to_reindex=[]).
+      NOTE2: nlegs are not created by this function. but they are just path[0:2] and path[-2:]
+    * analysis_pt_los(fast=True) 4x faster
+    * analysis_pt_time(fast=True) 2x faster
+    * analysis_pt_route_type(fast=True) 2x faster
+
+  * Logit reworked to run faster (up to 4x faster)
+
+## bug fixes
+  * incremental logit (had some edges case issues with missing od or symmetry)
+  * fix bug in PT pathfinder (route_breaker with route_column other than route_id didn’t work)
+
+
+
+## [3.12.2] (2026-11-25)
+
+## Features
+* road_pathfinder: tuple_tracker now also track od using the selected tuple. use self.merge(od=True) to return the tracked OD.
+* road_pathfinder: path_tracker added to tracke every paths used at each iteration
+## Changes 
+* preparation_pt_nodes_on_road_nodes: renamed (typo preparation_road_nodes_on_road_nodes)
+* preparation_pt_nodes_on_road_nodes: add overwrite_geom option
+
+## [3.12.1] (2026-11-16)
+
+## Changes
+
+* road_pathfinder: length is optional, only compute jam_speed if present.
+* step_logit: add verbose parameter
+* step_logit: add a definition of infity for the mode utility 
+
+## Bug Fix
+
+* csa: drop_off/pickup filter was skipping foothpaths, shifting the whole process of filtering
+
+## [3.12.0] (2026-11-07)
+
+## Features
+
+* road_pathfinder: LinksTracker now also track od using the select link. use self.merge(od=True) to return the tracked OD.
+* preparation_car_nodes_on_road_nodes(): simpler as faster mapmatching on road_nodes only. will match pt nodes to road nodes, not on links.
+
 ## [3.11.3] (2026-10-28)
 
 ## Bug Fix

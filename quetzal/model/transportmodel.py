@@ -6,6 +6,8 @@ from quetzal.analysis import analysis
 from quetzal.engine import engine, nested_logit
 from quetzal.engine.park_and_ride_pathfinder import ParkRidePathFinder
 from quetzal.engine.pathfinder import PublicPathFinder
+
+# TODO: make the roadpathfinder an object for simple import
 from quetzal.engine.road_pathfinder import (
     init_network,
     init_volumes,
@@ -72,6 +74,10 @@ class TransportModel(optimalmodel.OptimalModel, parkridemodel.ParkRideModel):
     volumes: pd.DataFrame
     zones: gpd.GeoDataFrame
 
+    los: pd.DataFrame
+    te_los: pd.DataFrame
+
+    # TOMOVE
     @track_args
     def step_distribution(self, segmented=False, deterrence_matrix=None, **od_volume_from_zones_kwargs):
         """Function performing distribution of flows with doubly constrained algorithm,
@@ -310,6 +316,7 @@ class TransportModel(optimalmodel.OptimalModel, parkridemodel.ParkRideModel):
                 keep_connectors=assign_on_connectors,
                 **kwargs,
             )
+
         time_dict = loaded_links['jam_time'].to_dict()
         if not assign_on_connectors:
             # need to add zone_to_road to time_dict, as they are not return by the roadPathfinder in that case.
@@ -317,14 +324,16 @@ class TransportModel(optimalmodel.OptimalModel, parkridemodel.ParkRideModel):
         _rlinks = self.road_links.copy()
         _connectors = self.zone_to_road.copy()
 
-        # if assign_on_connectors:
-        #     # concat both to assign flow, time, cost in 1 operation. split after
-        #     _rlinks = pd.concat([_rlinks, self.zone_to_road])
-
         _rlinks['jam_time'] = _rlinks.set_index(['a', 'b']).index.map(time_dict.get)
-        _rlinks['jam_speed'] = _rlinks['length'] / _rlinks['jam_time'] * 3.6
         _connectors['jam_time'] = _connectors.set_index(['a', 'b']).index.map(time_dict.get)
-        _connectors['jam_speed'] = _connectors['length'] / _connectors['jam_time'] * 3.6
+        if 'length' in _rlinks:
+            _rlinks['jam_speed'] = _rlinks['length'] / _rlinks['jam_time'] * 3.6
+        else:
+            print('could not compute jam_speed on road_links. (missing length column)')
+        if 'length' in _connectors:
+            _connectors['jam_speed'] = _connectors['length'] / _connectors['jam_time'] * 3.6
+        else:
+            print('could not compute jam_speed on zone_to_road. (missing length column)')
 
         volume_dict = loaded_links['flow'].to_dict()
         _rlinks['flow'] = _rlinks.set_index(['a', 'b']).index.map(volume_dict.get)
@@ -411,16 +420,16 @@ class TransportModel(optimalmodel.OptimalModel, parkridemodel.ParkRideModel):
     @track_args
     def step_pt_pathfinder(
         self,
-        broken_routes=True,
-        broken_modes=True,
-        route_column='route_id',
-        mode_column='route_type',
-        boarding_time=None,
-        speedup=False,
-        walk_on_road=False,
-        keep_pathfinder=False,
-        force=False,
-        path_analysis=True,
+        broken_routes: bool = True,
+        broken_modes: bool = True,
+        route_column: str = 'route_id',
+        mode_column: str = 'route_type',
+        boarding_time: str | float | None = None,
+        walk_on_road: bool = False,
+        fast: bool = False,
+        keep_pathfinder: bool = False,
+        force: bool = False,
+        path_analysis: bool = True,
         **kwargs,
     ):
         """Performs public transport pathfinder.
@@ -462,7 +471,8 @@ class TransportModel(optimalmodel.OptimalModel, parkridemodel.ParkRideModel):
         alighting_time : float, optional, default None
             aditional alighting time
 
-        speedup : not used anymore
+        fast : bool, optional, default False
+            return paths with vertex_index (int). run preparation_analysis_pt_vertices() first to have self.vertex_index
 
         walk_on_road : bool, optional, default False
             If True, will consider using the road network and zone_to_road for pedestrian paths.
@@ -479,12 +489,14 @@ class TransportModel(optimalmodel.OptimalModel, parkridemodel.ParkRideModel):
         path_analysis : bool, optional, default True
             Performs paths analysis, adds columns 'all_walk' and 'ntransfers' to the output pt_los
 
-
         Builds
         ----------
         self.pt_los :
 
         """
+        if 'speedup' in kwargs:
+            kwargs.pop('speedup', None)
+            print('speedup arg is deprecated. please remove')
         sets = ['nodes', 'links', 'zones']
         if walk_on_road:
             sets += ['road_nodes', 'road_links']
@@ -493,26 +505,24 @@ class TransportModel(optimalmodel.OptimalModel, parkridemodel.ParkRideModel):
             self.integrity_test_collision(sets)
 
         print('start publicpathfinder')
-        publicpathfinder = PublicPathFinder(self, walk_on_road=walk_on_road)
+        publicpathfinder = PublicPathFinder(self, walk_on_road=walk_on_road, fast=fast)
         publicpathfinder.find_best_paths(
             broken_routes=broken_routes,
             broken_modes=broken_modes,
             route_column=route_column,
             mode_column=mode_column,
             boarding_time=boarding_time,
+            fast=fast,
             **kwargs,
         )
 
         if keep_pathfinder:
             self.publicpathfinder = publicpathfinder
-
         self.pt_los = publicpathfinder.paths
-        analysis_nodes = pd.concat([self.nodes, self.road_nodes]) if walk_on_road else self.nodes
-        print('path_analysis')
+
         if path_analysis:
-            self.pt_los = analysis.path_analysis_od_matrix(
-                od_matrix=self.pt_los, links=self.links, nodes=analysis_nodes, centroids=self.centroids
-            )
+            print('path_analysis')
+            self.analysis_pt_los(walk_on_road=walk_on_road, fast=fast)
 
     @track_args
     def step_modal_split(self, build_od_stack=True, **modal_split_kwargs):
@@ -1192,6 +1202,9 @@ class TransportModel(optimalmodel.OptimalModel, parkridemodel.ParkRideModel):
         symmetric=False,
         incremental=False,
         clip=np.inf,
+        inf=np.inf,
+        engine='polars',
+        verbose=False,
     ):
         """Performs the nested logit : compute the probabilities per segment of the paths in self.los
         after having computed the utilities with function analysis_mode_utility.
@@ -1250,9 +1263,11 @@ class TransportModel(optimalmodel.OptimalModel, parkridemodel.ParkRideModel):
             raise Exception('symmetric utility unspported for nchunks > 1')
 
         if time_expanded:
+            assert self.te_los.index.is_unique, 'te_los must have unique index'
             od_cols.append('wished_departure_time')
             segmented_paths = segment_paths(self.te_los, self.segments, od_cols=od_cols)
         else:
+            assert self.los.index.is_unique, 'los must have unique index'
             segmented_paths = segment_paths(self.los, self.segments, od_cols=od_cols)
 
         if incremental:
@@ -1281,7 +1296,7 @@ class TransportModel(optimalmodel.OptimalModel, parkridemodel.ParkRideModel):
                 od_cols,
                 mode_nests=nests,
                 phi=nls,
-                verbose=False,
+                verbose=verbose,
                 decimals=decimals,
                 n_paths_max=n_paths_max,
                 nchunks=nchunks,
@@ -1289,12 +1304,14 @@ class TransportModel(optimalmodel.OptimalModel, parkridemodel.ParkRideModel):
                 return_od_tables=keep_od_tables,
                 symmetric=symmetric,
                 clip=clip,
+                inf=inf,
                 incremental=incremental,
                 ref_paths=ref_paths,
                 ref_probabilities=ref_probabilities,
+                engine=engine,
             )
-
         except AssertionError:
+            print('assert error')
             p_list = []
             mu_list = []
             mp_list = []
@@ -1313,9 +1330,11 @@ class TransportModel(optimalmodel.OptimalModel, parkridemodel.ParkRideModel):
                     n_paths_max=n_paths_max,
                     symmetric=symmetric,
                     clip=clip,
+                    inf=inf,
                     incremental=incremental,
                     ref_paths=ref_paths,
                     ref_probabilities=ref_probabilities,
+                    engine=engine,
                 )
                 p_list.append(p)
                 mu_list.append(mu)
@@ -1325,15 +1344,16 @@ class TransportModel(optimalmodel.OptimalModel, parkridemodel.ParkRideModel):
             mu = pd.concat(mu_list, ignore_index=True)
             mp = pd.concat(mp_list, ignore_index=True)
 
-        p.reset_index(inplace=True)
-        p.set_index(['segment', 'index'], inplace=True)
         for segment in self.segments:
+            segment_path = p.loc[p['segment'] == segment, 'probability']
+            index = segment_path.index.to_numpy()
+            probs = segment_path.to_numpy()
             if time_expanded:
-                self.te_los[(segment, 'probability')] = p.loc[segment]['probability']
+                self.te_los[(segment, 'probability')] = 0
+                self.te_los[(segment, 'probability')].loc[index] = probs
             else:
-                assert self.los.index.is_unique, 'los must have unique index'
-                self.los[(segment, 'probability')] = p.loc[segment]['probability']
-
+                self.los[(segment, 'probability')] = 0
+                self.los[(segment, 'probability')].loc[index] = probs
         self.probabilities = mp
         self.utilities = mu
 

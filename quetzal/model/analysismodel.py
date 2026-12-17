@@ -132,7 +132,7 @@ class AnalysisModel(summarymodel.SummaryModel):
             self.agg._build_pivot_stack_matrix(constrained_links, linprog_kwargs, **kwargs)
             self._disaggregate()
 
-    def analysis_pt_route_type(self, hierarchy):
+    def analysis_pt_route_type(self, hierarchy, fast=False):
         """Builds 'route_type' in pt_los based on 'route_types' and hierarchy.
         Each path in pt_los has an attribute route_types which regroups all the modes used in the path.
         This functions builds the 'route_type' which is the principal mode of the path based on the hierarchy of modes.
@@ -142,24 +142,32 @@ class AnalysisModel(summarymodel.SummaryModel):
         hierarchy : list
             Hierarchy of the modes found in the route_types. Ex : ['car','rail', 'subway', 'tram', 'bus', 'walk']
             means that when a path uses rail, tram and walk, the route_type will be defined as 'rail' which has the higher hierarchy.
-
+        fast:
+            if analysis_pt_los(fast=True) was used. perform the computation on the int paths (faster)
         Returns
         -------
         self.pt_los
             add columns route_type
         """
-        route_type_dict = self.links['route_type'].to_dict()
 
-        def higher_route_type(route_types):
+        def _higher_route_type(route_types):
             for mode in hierarchy:
                 if mode in route_types:
                     return mode
             return hierarchy[-1]
 
-        self.pt_los['route_types'] = self.pt_los['link_path'].apply(
-            lambda p: tuple(sorted({route_type_dict[l] for l in p}))
-        )
-        self.pt_los['route_type'] = self.pt_los['route_types'].apply(higher_route_type)
+        route_type_dict: dict[str, str] = self.links['route_type'].to_dict()  # type: ignore
+        if fast:
+            int_route_type_dict = {self.vertex_index[k]: v for k, v in route_type_dict.items()}
+            self.pt_los['route_types'] = self.pt_los['_link_path'].apply(
+                lambda p: tuple(sorted({int_route_type_dict[l] for l in p}))
+            )
+        else:
+            self.pt_los['route_types'] = self.pt_los['link_path'].apply(
+                lambda p: tuple(sorted({route_type_dict[l] for l in p}))
+            )
+
+        self.pt_los['route_type'] = self.pt_los['route_types'].apply(_higher_route_type)
         try:
             self.pr_los['route_types'] = self.pr_los['link_path_transit'].apply(
                 lambda p: ('car',) + tuple(sorted({route_type_dict[l] for l in p}))
@@ -191,14 +199,99 @@ class AnalysisModel(summarymodel.SummaryModel):
         los['ntlegs'] = los['path'].apply(path_to_ntlegs)
         self.car_los = los
 
-    def analysis_pt_los(self, walk_on_road=False):
-        analysis_nodes = pd.concat([self.nodes, self.road_nodes]) if walk_on_road else self.nodes
-        self.pt_los = analysis.path_analysis_od_matrix(
-            od_matrix=self.pt_los,
-            links=self.links,
-            nodes=analysis_nodes,
-            centroids=self.zones,
-        )
+    def analysis_pt_los(
+        self,
+        walk_on_road: bool = False,
+        fast: bool = False,
+        omitted: list[str] | None = None,
+        to_reindex: list[str] | None = None,
+    ):
+        """
+        from pt_los['path'] build subpath columns such as boardings nodes, link_path, etc.
+
+        walk_on_road:
+            if walk on road.
+        fast:
+            if False: build with normal network indexes (str)
+            if True: build with int indexes. paths will start with a underscore to flag the indexing method ('_boardings' instead of 'boardings').
+                    This will also ensure that subsequent method will fail if they dont support this indexing method.
+
+        omitted:
+            if fast=True, will not build the provided columns (ex: omitted=['footpaths', 'node_path'])
+        to_reindex
+            if fast=True, will create the provided column with normal str indexes (ex: to_reindex=['boardings'], will return 'boardings' and '_boardings')
+        return
+            if fast=False,
+                pt_los with columns
+                    ['boardings',
+                    'alightings',
+                    'node_path',
+                    'link_path',
+                    'footpaths',
+                    'ntlegs',
+                    'transfers',
+                    'boarding_links',
+                    'alighting_links',
+                    'all_walk',
+                    'ntransfers']
+            if fast=True
+                pt_los with columns
+                    ['_path',
+                    '_boardings',
+                    '_alightings',
+                    '_node_path',
+                    '_link_path',
+                    '_footpaths',
+                    '_transfers',
+                    '_boarding_links',
+                    '_alighting_links',
+                    '_all_walk',
+                    '_ntransfers']
+
+
+        """
+        to_reindex = [] if to_reindex is None else to_reindex
+        omitted = [] if omitted is None else omitted
+
+        if 'pt_vertices' not in self.__dict__:
+            print('preparation_analysis_pt_vertices')
+            self.preparation_analysis_pt_vertices(walk_on_road=walk_on_road)
+
+        if fast:  # fast method. return paths as lsit of int
+            _type_mapping = {'centroid': 0, 'node': 1, 'link': 2}
+            self.pt_vertices['_type'] = self.pt_vertices['type'].map(_type_mapping)
+            vertex_type: dict[int, int] = self.pt_vertices['_type'].to_dict()  # type: ignore
+
+            self.pt_los = analysis.fast_path_analysis_od_matrix(
+                los=self.pt_los,
+                vertex_index=self.vertex_index,
+                vertex_type=vertex_type,
+                to_skip=omitted,
+            )
+            # reindex cols to original index if necessary
+            self.analysis_reindex_pt_los_path(new_cols=to_reindex)
+
+        else:
+            vertex: dict[str, str] = self.pt_vertices.set_index('vertex')['type'].to_dict()  # type: ignore
+            self.pt_los = analysis.path_analysis_od_matrix(
+                od_matrix=self.pt_los,
+                links=self.links,
+                vertex_type=vertex,
+            )
+
+    def analysis_reindex_pt_los_path(self, new_cols: list[str] = ['boardings', 'alightings']):
+        """
+        convert self.analysis_pt_los(fast=True) to analysis_pt_los(fast=False) columns
+        take int paths, like "_boardings", and return network index path "boardings" (from int to str)
+        new_cols:
+            ['boardings', 'alightings', node_path', 'link_path', 'footpaths', 'transfers', 'boarding_links', 'alighting_links']
+        return
+            pt_los columns provided in new_cols
+
+        """
+
+        for col in new_cols:
+            self.pt_los[col] = analysis.remap_paths(self.pt_los[f'_{col}'], self.index_vertex)
 
     def lighten_car_los(self, los_attributes=['car_los']):
         to_drop = ['node_path', 'link_path', 'ntlegs']
@@ -219,6 +312,14 @@ class AnalysisModel(summarymodel.SummaryModel):
             'ntlegs',
             'time_link_path',
             'transfers',
+            '_boardings',
+            '_alightings',
+            '_node_path',
+            '_link_path',
+            '_footpaths',
+            '_transfers',
+            '_boarding_links',
+            '_alighting_links',
         ]
         for los in los_attributes:
             try:
@@ -312,12 +413,13 @@ class AnalysisModel(summarymodel.SummaryModel):
 
     def analysis_pt_time(
         self,
-        boarding_time=None,
+        boarding_time: float | None = None,
         alighting_time=None,
         walk_on_road=False,
         time_only=False,
         link_time_col='time',
         waiting_time_expr='headway / 2',
+        fast=False,
     ):
         """
         boarding_time:
@@ -333,15 +435,17 @@ class AnalysisModel(summarymodel.SummaryModel):
             'time' chose the column in self.links used to compute in_vehicle_time
         waiting_time_expr:
             'headway / 2'. how to compute waiting time from links. self.links.eval('headway / 2')
-
-        return self.pt_los
+        fast:
+            if analysis_pt_los(fast=True) was used. perform the computation on the int paths (faster)
+        return
+            self.pt_los with columns
+                ['time', 'access_time', 'footpath_time', 'waiting_time', 'boarding_time', 'in_vehicle_time']
         """
-        assert not (boarding_time is not None and 'boarding_time' in self.links.columns)
-        boarding_time = 0 if boarding_time is None else boarding_time
-
+        assert not (boarding_time is not None and 'boarding_time' in self.links.columns), (
+            'boarding_time must be None when there is a boarding_time column in self.links'
+        )
+        boarding_time = 0 if (boarding_time is None and 'boarding_time' not in self.links.columns) else boarding_time
         assert alighting_time is None, 'cannot perform analysis_pt_time with alighting_time'
-
-        assert 'ntlegs' in self.pt_los.columns, 'run self.analysis_pt_los() first'
 
         if walk_on_road:
             road_links = self.road_links.copy()
@@ -365,31 +469,33 @@ class AnalysisModel(summarymodel.SummaryModel):
             footpaths = self.footpaths
             access = self.zone_to_transit
 
-        d = access.set_index(['a', 'b'])['time'].to_dict()
-        self.pt_los['access_time'] = self.pt_los['ntlegs'].apply(lambda ls: sum([d[t] for t in ls]))
-
-        d = footpaths.set_index(['a', 'b'])['time'].to_dict()
-        self.pt_los['footpath_time'] = self.pt_los['footpaths'].apply(lambda ls: sum([d[t] for t in ls]))
-
-        d = self.links[link_time_col].to_dict()
-        self.pt_los['in_vehicle_time'] = self.pt_los['link_path'].apply(lambda ls: sum([d[t] for t in ls]))
-        self.links["waiting_time"] = self.links["waiting_time"].astype(float)
-        d = self.links.eval(waiting_time_expr).to_dict()
-        self.pt_los['waiting_time'] = self.pt_los['boarding_links'].apply(lambda ls: sum([d[t] for t in ls]))
-
-        if 'boarding_time' in self.links.columns:
-            d = self.links['boarding_time'].to_dict()
-            self.pt_los['boarding_time'] = self.pt_los['boarding_links'].apply(lambda ls: sum([d[t] for t in ls]))
+        if 'waiting_time' in self.links.columns:
+            self.links['waiting_time'] = self.links['waiting_time'].astype(float)
+        if fast:
+            times = analysis.fast_analysis_pt_time(
+                self.pt_los,
+                self.links,
+                access,
+                footpaths,
+                self.vertex_index,
+                link_time_col=link_time_col,
+                waiting_time_expr=waiting_time_expr,
+                boarding_time=boarding_time,
+            )
         else:
-            self.pt_los['boarding_time'] = self.pt_los['boarding_links'].apply(lambda t: len(t) * boarding_time)
+            times = analysis.analysis_pt_time(
+                self.pt_los,
+                self.links,
+                access,
+                footpaths,
+                link_time_col=link_time_col,
+                waiting_time_expr=waiting_time_expr,
+                boarding_time=boarding_time,
+            )
 
-        cols = [
-            'access_time',
-            'footpath_time',
-            'waiting_time',
-            'boarding_time',
-            'in_vehicle_time',
-        ]
+        for key, value in times.items():
+            self.pt_los[key] = value
+        cols = times.keys()
         self.pt_los['time'] = self.pt_los[cols].T.sum()
 
         if time_only:
@@ -459,7 +565,6 @@ class AnalysisModel(summarymodel.SummaryModel):
         self.lines = analysis.analysis_tp_summary(self.lines)
         self.economic_series = analysis.economic_series(self.od_stack, self.lines)
 
-    @track_args
     def analysis_desire(self, store_shp=False, **to_shp_kwarg):
         """
         Builds the desire matrix
@@ -491,7 +596,6 @@ class AnalysisModel(summarymodel.SummaryModel):
             ]
             self.desire_lines = self.neighborhood.volume[columns_to_keep].dropna(subset=['geometry'])
 
-    @track_args
     def analysis_checkpoints(self, link_checkpoints=(), node_checkpoints=(), **loaded_links_and_nodes_kwargs):
         """
         tree analysis (arborescences)

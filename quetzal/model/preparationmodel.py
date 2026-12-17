@@ -802,6 +802,7 @@ class PreparationModel(model.Model, cubemodel.cubeModel):
 
         self.links['road_node_list'] = self.links.index.map(road_node_dict.get)
 
+        self.links['road_link_list'] = self.links.index.map(road_link_dict.get)
         self.links['road_link_list'] = self.links['road_link_list'].apply(lambda x: x if isinstance(x, list) else [])
         self.links['road_node_list'] = self.links['road_node_list'].apply(lambda x: x if isinstance(x, list) else [])
         length_dict = road_network.road_links['length'].to_dict()
